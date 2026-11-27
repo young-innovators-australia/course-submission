@@ -55,7 +55,7 @@ mark uncertain text. Crossed-out passages have not been treated as requirements.
 3. Choose `--stdout FILE` to compare output or `--no-out` to check exit status
    only. An empty output file means the program should print nothing. There is
    no reference implementation requirement.
-4. Test ordering is JSON array order in SQLite. `--index` is 1-based and
+4. Test ordering follows the `test-info` text file, one test name per line. `--index` is 1-based and
    defaults to appending. Remove and reinsert a test to replace it.
 5. `give` runs public tests, then stores files even on test failure; its receipt
    does not imply a pass. Hidden tests run only during staff marking.

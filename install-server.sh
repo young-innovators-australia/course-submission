@@ -36,15 +36,25 @@ install -o root -g root -m 0644 "$source_dir/store.py" "$source_dir/runner.py" "
 ln -sfnT "$install_dir/C101" /usr/local/bin/C101
 
 install -d -o "$account" -g "$(id -gn "$account")" -m 0700 "$state_dir"
-if [[ ! -f $state_dir/data/course.db ]]; then
+course_dir=$state_dir/C101
+if [[ ! -e $course_dir ]]; then
     runuser -u "$account" -- /usr/bin/python3 "$install_dir/C101" admin setup \
-        --data "$state_dir/data" --staff "$staff"
+        --data "$course_dir" --staff "$staff"
 else
-    printf 'Keeping the existing course database and staff list.\n'
+    printf 'Keeping the existing course files and staff list.\n'
 fi
 
 install -o root -g root -m 0644 "$source_dir/c101.service" /etc/systemd/system/c101.service
 systemctl daemon-reload
 systemctl enable c101.service
 systemctl restart c101.service
-printf 'C101 service started. Run C101 test from a staff or student account.\n'
+for attempt in {1..30}; do
+    if [[ -S /run/c101/course.sock ]] &&
+        C101_SOCKET=/run/c101/course.sock /usr/bin/python3 "$install_dir/C101" test >/dev/null 2>&1; then
+        printf 'C101 service is ready. Run C101 test from any course account.\n'
+        exit 0
+    fi
+    sleep 0.2
+done
+printf 'C101 did not become ready. Check: journalctl -u c101.service -n 30 --no-pager\n' >&2
+exit 1

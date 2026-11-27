@@ -3,8 +3,8 @@
 C101 is a Python 3 command for fetching exercises, running autotests, and
 submitting files on a Linux teaching server. Students sign in with their own
 Linux accounts. The local Unix socket uses Linux credentials to identify each
-caller. A private SQLite database stores activities, test order, submissions,
-and released feedback.
+caller. It stores course data as ordinary files in a private course directory.
+Every Linux account, including staff, can submit without registering.
 
 ## Install on the YIA server
 
@@ -28,9 +28,14 @@ C101 test
 
 The installer creates the unprivileged `c101svc` service account, installs
 the command in `/usr/local/bin`, and enables the service at boot. It keeps
-course data in `/var/lib/c101/data/course.db`. You can rerun it after pulling
-an update. It preserves the database and staff list on subsequent runs.
+course files in `/var/lib/c101/C101`. You can rerun it after pulling an
+update. It preserves the course folders and staff list on subsequent runs.
 Existing staff can grant access with `C101 admin add USERNAME`.
+
+If you installed the earlier SQLite version, pull this version and rerun
+the installer. It starts a fresh course tree and leaves the old
+`/var/lib/c101/data/course.db` untouched. Use this upgrade path when
+you have no data to carry over.
 
 Log in as a student and run `C101 test` again. It should report the student's
 Linux username. Then follow the sample activity below to check that the
@@ -108,6 +113,37 @@ use `C101 admin remove-test ACTIVITY TEST` and add the new definition with
 
 The service is intended for a small class. Requests and replies are limited
 to 2 MB each, including a full activity's marking results when releasing marks.
-Back up the private database using SQLite's backup facility.
+
+## Course files and permissions
+
+```text
+/var/lib/c101/C101/
+├── staff                        # One staff Linux username per line
+└── activities/
+    └── double/
+        ├── starter/
+        │   └── double.py
+        ├── test-info            # One test name per line, in run order
+        ├── autotests/
+        │   └── two/
+        │       ├── command.json # Arguments, hidden flag, expected exit status
+        │       ├── stdin
+        │       ├── stdout
+        │       ├── stderr
+        │       └── extra/
+        ├── submissions/
+        │   └── alex/
+        │       └── 1/
+        │           ├── submission.json
+        │           └── files/
+        │               └── double.py
+        └── marks.json           # Created when staff release marks
+```
+
+The course directory has mode `0700` and belongs to `c101svc`. Root can
+inspect it with `sudo`. Staff and students normally use `C101`, which
+checks each caller's Linux username before returning private files, tests,
+or marks. For a consistent backup, stop `c101.service`, copy the course
+directory with permissions preserved, and start the service again.
 
 See [NOTES.md](NOTES.md) for the transcription and decisions.
