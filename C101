@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Fetch exercises, run autotests, and submit coursework for C101."""
+
+import argparse
+import os
+import socket
+import sys
+from pathlib import Path
+
+import runner
+import store
+
+
+def request(action, *, admin=False, **fields):
+    """Send a request to the local course service."""
+    path = os.environ.get("C101_SOCKET", "/run/c101/course.sock")
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(10)
+        client.connect(path)
+        with client.makefile("rwb") as stream:
+            store.write_message(stream, dict(action=action, admin=admin, **fields))
+            response = store.read_message(stream)
+    if "error" in response:
+        raise ValueError(response["error"])
+    return response["result"]
+
+
+def read_text(path):
+    """Read UTF-8 text while preserving the original newline bytes."""
+    if not path.is_file():
+        raise ValueError(f"Expected a regular file: {path}")
+    with path.open("rb") as source:
+        data = source.read(store.LIMIT + 1)
+    if len(data) > store.LIMIT:
+        raise ValueError(f"File is too large: {path}")
+    return data.decode()
+
+
+def bundle(paths):
+    """Read files using their basenames as submission or test file names."""
+    result = {}
+    for path in map(Path, paths):
+        filename = store.name(path.name)
+        if filename in result:
+            raise ValueError(f"Duplicate filename: {filename}")
+        result[filename] = read_text(path)
+    return result
+
+
+def save_files(files, destination):
+    """Write retrieved files without overwriting existing work."""
+    store.files(files)
+    targets = {destination / filename: contents for filename, contents in files.items()}
+    for path in targets:
+        if os.path.lexists(path):
+            raise ValueError(f"File already exists: {path}")
+    destination.mkdir(parents=True, exist_ok=True)
+    for path, contents in targets.items():
+        with path.open("xb") as output:
+            output.write(contents.encode())
+        print(path)
+
+
+def show_summary(rows):
+    """Print submission history and distinguish public and released results."""
+    if not rows:
+        print("No submissions")
+    for row in rows:
+        passed, total = row["public"]
+        mark = row["mark"]
+        formal = "?" if mark is None else f"{sum(r['passed'] for r in mark)}/{len(mark)}"
+        print(f"{row['activity']} {row['username']} #{row['number']} {row['submitted']} "
+              f"public {passed}/{total}, formal {formal}")
+
+
+def run_public(activity, files):
+    """Run the public tests and display the result."""
+    tests = request("autotest", activity=activity)
+    results = [runner.run_test(test, files) for test in tests]
+    print(runner.report(results) if tests else "No public tests configured")
+    return [sum(result["passed"] for result in results), len(results)]
+
+
+def mark_activity(activity, release):
+    """Retest latest submissions in isolation and optionally release feedback."""
+    inputs = request("mark-input", admin=True, activity=activity)
+    tests = inputs["tests"]
+    if not release:
+        tests = [test for test in tests if not test["hidden"]]
+    if not inputs["latest"]:
+        print("No submissions")
+        return
+    if not tests:
+        raise ValueError("No tests to run")
+    runner.check_sandbox()
+    reports = []
+    for username, number in inputs["latest"].items():
+        submission = request("fetch-submission", admin=True, activity=activity,
+                             username=username, number=number)
+        results = [runner.run_test(test, submission["files"], formal=True) for test in tests]
+        reports.append(dict(username=username, number=number, results=results))
+        print(f"{username} submission #{number}\n{runner.report(results)}")
+    if release:
+        request("release", admin=True, activity=activity, tests=tests, reports=reports)
+        print(f"Released feedback for {len(reports)} submission(s)")
+
+
+def student_command(args):
+    """Run one student command with the caller's authenticated identity."""
+    action = args.action
+    if action == "test":
+        print(f"C101 is available. Service sees you as {request('ping')}.")
+    elif action == "summary":
+        show_summary(request(action))
+    elif action == "fetch":
+        save_files(request(action, activity=args.activity), args.directory)
+    elif action == "fetch-submission":
+        result = request(action, activity=args.activity, number=args.number)
+        save_files(result["files"], args.directory or Path(f"{args.activity}-{result['number']}"))
+    elif action == "feedback":
+        rows = [r for r in request("summary") if r["activity"] == args.activity]
+        row = next((r for r in reversed(rows) if args.number in (None, r["number"])), None)
+        if row is None or row["mark"] is None:
+            raise ValueError("No released feedback for that submission")
+        output = args.output or Path(f"{args.activity}-{row['number']}-feedback.txt")
+        with output.open("x", encoding="utf-8") as stream:
+            stream.write(runner.report(row["mark"]) + "\n")
+        print(output)
+    elif action in ("autotest", "give"):
+        paths = args.files
+        if not paths:
+            paths = sorted(request("fetch", activity=args.activity))
+        if not paths:
+            raise ValueError("Specify the files to test")
+        sources = bundle(paths)
+        passed, total = run_public(args.activity, sources)
+        if action == "autotest":
+            return int(passed < total)
+        number = request("give", activity=args.activity, files=sources, public=[passed, total])
+        print(f"Saved {args.activity} submission #{number}")
+    return 0
+
+
+def staff_command(args):
+    """Handle staff commands and package files before sending them to the service."""
+    action = args.staff_action
+    if action == "setup":
+        os.umask(0o077)
+        store.setup(args.data, args.staff)
+        print(f"Created course data in {args.data}")
+    elif action == "serve":
+        os.umask(0o077)
+        store.serve(args.data, args.socket)
+    elif action == "add":
+        request(action, admin=True, username=args.username)
+    elif action == "create":
+        request(action, admin=True, activity=args.activity, starter=bundle(args.starter))
+    elif action == "add-test":
+        if args.no_out == (args.stdout is not None):
+            raise ValueError("Specify exactly one of --stdout or --no-out")
+        if args.no_out and args.stderr is not None:
+            raise ValueError("--stderr compares output and cannot be used with --no-out")
+        test = {
+            "name": args.test_name, "command": args.run, "hidden": args.hidden,
+            "no_out": args.no_out, "exit": args.exit, "extras": bundle(args.extra),
+        }
+        for field in ("stdin", "stdout", "stderr"):
+            path = getattr(args, field)
+            test[field] = read_text(path) if path is not None else ""
+        request(action, admin=True, activity=args.activity, test=test, index=args.index)
+    elif action == "remove-test":
+        request(action, admin=True, activity=args.activity, test_name=args.test_name)
+    elif action == "fetch-submission":
+        result = request(action, admin=True, activity=args.activity,
+                         username=args.username, number=args.number)
+        destination = args.directory or Path(f"{args.activity}-{args.username}-{result['number']}")
+        save_files(result["files"], destination)
+    elif action == "summary":
+        for activity, rows in request(action, admin=True).items():
+            student_count = len({row["username"] for row in rows})
+            print(f"{activity}: {student_count} student(s), {len(rows)} submission(s)")
+            show_summary(rows)
+    elif action == "activity-summary":
+        show_summary(request(action, admin=True, activity=args.activity))
+    elif action in ("remark-test", "mark-submission"):
+        mark_activity(args.activity, release=action == "mark-submission")
+    return 0
+
+
+def student_parser(commands):
+    """Declare student commands and their command-specific help."""
+    commands.add_parser("help", help="show this help")
+    commands.add_parser("test", help="check that the command and service are accessible")
+    fetch = commands.add_parser("fetch", help="download starter files")
+    fetch.add_argument("activity")
+    fetch.add_argument("--directory", type=Path, default=Path("."), help="destination directory")
+    for command, help_text in (
+        ("autotest", "run public tests on local files"),
+        ("give", "run public tests and save a numbered submission"),
+    ):
+        parser = commands.add_parser(command, help=help_text)
+        parser.add_argument("activity")
+        parser.add_argument("files", nargs="+" if command == "give" else "*",
+                            help="local files (autotest defaults to the starter filenames)")
+    commands.add_parser("summary", help="list your submissions and marks")
+    retrieve = commands.add_parser("fetch-submission", help="download one of your submissions")
+    retrieve.add_argument("activity")
+    retrieve.add_argument("number", type=int, nargs="?", help="submission number (default: latest)")
+    retrieve.add_argument("--directory", type=Path, help="destination directory")
+    feedback = commands.add_parser("feedback", help="save released test feedback to a text file")
+    feedback.add_argument("activity")
+    feedback.add_argument("number", type=int, nargs="?", help="submission number (default: latest)")
+    feedback.add_argument("--output", type=Path, help="output filename")
+
+
+def staff_parser(commands):
+    """Declare staff commands and flags."""
+    admin = commands.add_parser("admin", help="manage the course")
+    sub = admin.add_subparsers(dest="staff_action", required=True)
+    setup = sub.add_parser("setup", help="initialise private course data")
+    setup.add_argument("--data", type=Path, required=True)
+    setup.add_argument("--staff", required=True, help="initial staff Linux username")
+    serve = sub.add_parser("serve", help="run the storage service")
+    serve.add_argument("--data", type=Path, required=True)
+    serve.add_argument("--socket", type=Path, required=True)
+    sub.add_parser("add", help="grant a Linux account staff access").add_argument("username")
+    create = sub.add_parser("create", help="create an activity and add starter files")
+    create.add_argument("activity")
+    create.add_argument("starter", nargs="*", help="starter files")
+    test = sub.add_parser("add-test", help="insert or append an autotest")
+    test.add_argument("activity")
+    test.add_argument("test_name")
+    test.add_argument("--index", type=int, help="1-based position (default: append)")
+    test.add_argument("--hidden", "-hidden", action="store_true", help="run only during formal marking")
+    test.add_argument("--no-out", "-no_out", action="store_true", help="check exit status only")
+    test.add_argument("--stdin", type=Path, help="input file")
+    test.add_argument("--stdout", type=Path, help="expected stdout file (may be empty)")
+    test.add_argument("--stderr", type=Path, help="expected stderr file (default: empty)")
+    test.add_argument("--exit", type=int, default=0, help="expected exit status (default: 0)")
+    test.add_argument("--extra", action="append", default=[], help="stage an extra file (repeatable)")
+    test.add_argument("--run", nargs=argparse.REMAINDER, required=True,
+                      help="command followed by arguments; put this option last")
+    remove = sub.add_parser("remove-test", help="remove a named test")
+    remove.add_argument("activity")
+    remove.add_argument("test_name")
+    retrieve = sub.add_parser("fetch-submission", help="download a student's submission")
+    retrieve.add_argument("activity")
+    retrieve.add_argument("username")
+    retrieve.add_argument("number", type=int, nargs="?", help="submission number (default: latest)")
+    retrieve.add_argument("--directory", type=Path, help="destination directory")
+    sub.add_parser("summary", help="list all activities and submission results")
+    for command, help_text in (
+        ("activity-summary", "show submissions for one activity"),
+        ("remark-test", "recheck public tests on latest submissions without releasing results"),
+        ("mark-submission", "run all tests on latest submissions and release feedback"),
+    ):
+        sub.add_parser(command, help=help_text).add_argument("activity")
+
+
+def main():
+    """Parse arguments and print actionable errors without a traceback."""
+    parser = argparse.ArgumentParser(prog="C101", description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    student_parser(commands)
+    staff_parser(commands)
+    args = parser.parse_args()
+    if args.action == "help":
+        parser.print_help()
+        return 0
+    try:
+        if args.action == "admin":
+            return staff_command(args)
+        return student_command(args)
+    except (ValueError, OSError, KeyError) as error:
+        print(f"C101: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

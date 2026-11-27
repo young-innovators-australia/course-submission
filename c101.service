@@ -1,0 +1,13 @@
+[Unit]
+Description=C101 coursework submission service
+
+[Service]
+User=c101svc
+RuntimeDirectory=c101
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /opt/c101/C101 admin serve --data /var/lib/c101/data --socket /run/c101/course.sock
+Restart=on-failure
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
