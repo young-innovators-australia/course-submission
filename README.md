@@ -105,6 +105,22 @@ or multiple steps, use a staff script with a shebang and supply it with
 `--extra`. Repeat `--extra` to include other files your test needs. Files are
 flat UTF-8 text, and extra filenames must differ from student filenames.
 
+For C exercises using `dcc`, the test script can compile with
+`dcc -Werror -fsanitize=valgrind answer.c -o answer` and then run
+`./answer`. The `-Werror` option makes compiler warnings fail the test.
+Valgrind mode fits the runner's address-space limit more easily than
+the default AddressSanitizer mode, which reserves a large virtual address
+range. Install `dcc` and its dependencies system-wide so the formal marking
+sandbox can find them. Its command path includes `/usr/local/bin` and
+`/usr/bin`.
+
+Each test has 15 seconds for compilation and execution, a 512 MiB per-process
+virtual address-space limit, and a 16 MiB per-file write limit. The runner
+rejects stdout or stderr at 64 KiB. The address-space limit includes the
+compiler or runtime overhead. It does not raise the shell's stack limit.
+For large C arrays, check how much memory the dimensions need and use heap
+allocation when the array would exceed the stack.
+
 `--no-out` checks the exit status only. `--stdout` checks stdout exactly,
 including trailing newlines. With `--stdout`, stderr defaults to empty and
 can be set using `--stderr`. `--exit` defaults to zero. For test replacement,
@@ -147,3 +163,15 @@ or marks. For a consistent backup, stop `c101.service`, copy the course
 directory with permissions preserved, and start the service again.
 
 See [NOTES.md](NOTES.md) for the transcription and decisions.
+
+## Maintain the service
+
+- [C101](C101) defines the student and staff commands and their help.
+- [store.py](store.py) checks Linux identities and reads and writes course files.
+- [runner.py](runner.py) stages test files and runs programs, with Bubblewrap
+  for staff marking.
+- [install-server.sh](install-server.sh) installs the command and the
+  [systemd unit](c101.service).
+
+Keep course handouts, starter files and registration scripts with the course
+materials. The service does not need a copy of the course website.

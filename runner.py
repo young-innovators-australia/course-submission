@@ -9,14 +9,17 @@ import tempfile
 from pathlib import Path
 
 OUTPUT_LIMIT = 65_536
-TIME_LIMIT = 5
+FILE_LIMIT = 16 * 1024**2
+MEMORY_LIMIT = 512 * 1024**2
+WORKSPACE_LIMIT = 64 * 1024**2
+TIME_LIMIT = 15
 
 
-def limit_output():
-    """Cap writes per file and disable core dumps in the child process."""
-    resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_LIMIT, OUTPUT_LIMIT))
+def set_resource_limits():
+    """Cap files and address space, and disable core dumps in the child process."""
+    resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
+    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
 
 
 def sandbox_command(command, directory):
@@ -26,10 +29,14 @@ def sandbox_command(command, directory):
         raise ValueError("Formal marking requires Bubblewrap (bwrap)")
     args = [bwrap, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", "/tmp", "--size", "16777216", "--tmpfs", "/work",
+            "--size", str(WORKSPACE_LIMIT), "--tmpfs", "/tmp",
+            "--size", str(WORKSPACE_LIMIT), "--tmpfs", "/work",
             "--ro-bind", str(directory), "/input", "--chdir", "/work"]
     for system_path in ("/bin", "/sbin", "/lib", "/lib64", "/lib32"):
-        if Path(system_path).exists():
+        path = Path(system_path)
+        if path.is_symlink() and Path("/usr") in path.resolve().parents:
+            args += ["--symlink", os.readlink(path), system_path]
+        elif path.exists():
             args += ["--ro-bind", system_path, system_path]
     return [*args, "--", "/bin/sh", "-c", 'cp -a /input/. . && exec "$@"', "runner", *command]
 
@@ -48,8 +55,9 @@ def execute(command, stdin, cwd):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         with subprocess.Popen(
             command, cwd=cwd, stdin=subprocess.PIPE, stdout=out, stderr=err,
-            start_new_session=True, preexec_fn=limit_output,
-            env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C.UTF-8"},
+            start_new_session=True, preexec_fn=set_resource_limits,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent",
+                 "LC_ALL": "C.UTF-8"},
         ) as process:
             try:
                 process.communicate(stdin.encode(), timeout=TIME_LIMIT)
@@ -62,7 +70,7 @@ def execute(command, stdin, cwd):
                     pass
             out.seek(0)
             err.seek(0)
-            return process.returncode, out.read(), err.read()
+            return process.returncode, out.read(OUTPUT_LIMIT), err.read(OUTPUT_LIMIT)
 
 
 def compare(test, status, stdout, stderr):
