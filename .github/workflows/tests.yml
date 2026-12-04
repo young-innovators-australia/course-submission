@@ -1,0 +1,15 @@
+name: Check C101
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check dash scripts
+        run: |
+          dash -n install-server.sh
+          dash -n compare-output.sh
+      - name: Check test runner, reports and existing submission compatibility
+        run: python3 -m unittest discover -s tests -v

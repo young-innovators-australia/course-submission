@@ -9,6 +9,7 @@ from pathlib import Path
 
 import runner
 import store
+import progress
 
 
 def request(action, *, admin=False, **fields):
@@ -77,7 +78,8 @@ def run_public(activity, files):
     """Run the public tests and display the result."""
     tests = request("autotest", activity=activity)
     results = [runner.run_test(test, files) for test in tests]
-    print(runner.report(results) if tests else "No public tests configured")
+    print(runner.report(results, color=sys.stdout.isatty() and "NO_COLOR" not in os.environ)
+          if tests else "No public tests configured")
     return [sum(result["passed"] for result in results), len(results)]
 
 
@@ -182,6 +184,13 @@ def staff_command(args):
             show_summary(rows)
     elif action == "activity-summary":
         show_summary(request(action, admin=True, activity=args.activity))
+    elif action == "reports":
+        catalog = progress.read_catalog(args.catalog) if args.catalog else None
+        roster = progress.read_roster(args.roster) if args.roster else None
+        count = progress.export(request("summary", admin=True), args.output,
+                                catalog=catalog, roster=roster, through_week=args.through_week,
+                                student=args.student, timezone_name=args.timezone)
+        print(f"Saved {count} private student report(s) in {args.output}")
     elif action in ("remark-test", "mark-submission"):
         mark_activity(args.activity, release=action == "mark-submission")
     return 0
@@ -249,6 +258,13 @@ def staff_parser(commands):
     retrieve.add_argument("number", type=int, nargs="?", help="submission number (default: latest)")
     retrieve.add_argument("--directory", type=Path, help="destination directory")
     sub.add_parser("summary", help="list all activities and submission results")
+    reports = sub.add_parser("reports", help="export private student HTML reports and progress CSVs")
+    reports.add_argument("--output", type=Path, required=True, help="new private output directory")
+    reports.add_argument("--catalog", type=Path, help="CSV: activity,week,title,kind")
+    reports.add_argument("--roster", type=Path, help="CSV: username,name (includes non-submitters)")
+    reports.add_argument("--through-week", type=int, help="include catalog weeks up to this week")
+    reports.add_argument("--student", help="report for just this Linux username")
+    reports.add_argument("--timezone", default="Australia/Sydney", help="timezone for submission dates")
     for command, help_text in (
         ("activity-summary", "show submissions for one activity"),
         ("remark-test", "recheck public tests on latest submissions without releasing results"),

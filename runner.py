@@ -85,15 +85,26 @@ def compare(test, status, stdout, stderr):
     for label, actual in (("stdout", stdout), ("stderr", stderr)):
         expected = test[label].encode()
         if actual != expected:
-            actual_lines = actual.splitlines(keepends=True)
-            expected_lines = expected.splitlines(keepends=True)
-            for i in range(max(len(actual_lines), len(expected_lines))):
-                got = actual_lines[i] if i < len(actual_lines) else None
-                want = expected_lines[i] if i < len(expected_lines) else None
-                if got != want:
-                    show = lambda line: "<end of output>" if line is None else repr(line[:240].decode(errors="backslashreplace"))
-                    errors.append(f"{label}, line {i + 1}: expected {show(want)}, got {show(got)}")
-                    break
+            with tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                (directory / "actual").write_bytes(actual)
+                (directory / "expected").write_bytes(expected)
+                result = subprocess.run(
+                    ["/bin/dash", str(Path(__file__).with_name("compare-output.sh")),
+                     label, str(directory / "actual"), str(directory / "expected")],
+                    capture_output=True, timeout=5,
+                )
+                if result.returncode != 1:
+                    raise ValueError("Output comparison failed: " + result.stderr.decode(errors="replace"))
+                if actual + b"\n" == expected:
+                    errors.append(f"Missing newline at the end of {label}.")
+                elif expected + b"\n" == actual:
+                    errors.append(f"Extra newline at the end of {label}.")
+                # Show control bytes safely; student output must not control the terminal.
+                explanation = result.stdout.decode(errors="backslashreplace")
+                explanation = "".join(c if c in "\n\t" or c.isprintable()
+                                      else f"\\x{ord(c):02x}" for c in explanation)
+                errors.append(explanation.rstrip("\n"))
     return errors
 
 
@@ -127,12 +138,20 @@ def run_test(test, sources, formal=False):
     return dict(name=test["name"], passed=not errors, errors=errors)
 
 
-def report(results):
+def report(results, color=False):
     """Format test outcomes for terminals and released feedback files."""
     lines = []
+    def paint(text, code):
+        return f"\033[{code}m{text}\033[0m" if color else text
+
     for result in results:
-        status = "PASS" if result["passed"] else "FAIL"
-        lines.append(f"{status} {result['name']}")
-        lines.extend(f"  {error}" for error in result["errors"])
-    lines.append(f"{sum(result['passed'] for result in results)}/{len(results)} passed")
+        status = "passed" if result["passed"] else "failed"
+        lines.append(paint(f"Test {result['name']} - {status}", "32" if result["passed"] else "31"))
+        for error in result["errors"]:
+            for line in error.splitlines():
+                if line.startswith(("-", "+")):
+                    line = paint(line, "31" if line.startswith("-") else "32")
+                lines.append(f"  {line}")
+    passed = sum(result["passed"] for result in results)
+    lines.append(f"** {passed} tests passed, {len(results) - passed} tests failed **")
     return "\n".join(lines)
